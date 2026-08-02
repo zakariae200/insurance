@@ -1,24 +1,40 @@
-# ---- core data stack ----
-pandas>=2.2,<3
-numpy>=1.26,<3
-scipy>=1.13
-openpyxl>=3.1            # reads the .xlsx source file
+# Development set: everything needed to explore, train, test and serve.
+# requirements-api.txt is the smaller serving subset that goes into the container.
+#
+# ---------------------------------------------------------------------------
+# Pinned in two tiers, matching requirements-api.txt.
+#
+# Anything that shapes the trained artefact is pinned EXACTLY. CI reruns train.py on
+# a clean machine and asserts it still reproduces [0.130, 0.008, 0.087, 0.101, 0.009];
+# with open ranges the runner would resolve whatever is newest that week, LightGBM
+# would split a tree slightly differently, and that test would fail for a reason that
+# has nothing to do with the change being tested.
+#
+# Everything else stays on a range. A newer pytest or matplotlib cannot move a
+# prediction, and holding them still would decline security fixes for no benefit.
+# ---------------------------------------------------------------------------
 
-# ---- modelling ----
-scikit-learn>=1.5,<2
-lightgbm>=4.5            # the chosen model: native categorical + NaN handling
-xgboost>=3.0             # benchmarked alternative (ml.ipynb section 9)
+# ---- reproduces the artefact: bump these only through a retrain ----
+numpy==2.4.6
+pandas==2.3.3
+scipy==1.18.0
+scikit-learn==1.9.0
+lightgbm==4.7.0          # the chosen model: native categorical + NaN handling
+shap==0.52.0             # feature attribution -> the "why" behind each prediction
+joblib==1.5.3            # saves and loads the fitted pipeline
+sentence-transformers==5.6.1   # multilingual embeddings, run locally so claim text
+torch>=2.4                     # never leaves the machine (NL/SE/FI is EU personal data)
+
+# ---- reading the source data ----
+openpyxl>=3.1            # pandas needs this to open the .xlsx; train.py fails without it
+
+# ---- explored in ml.ipynb, not shipped ----
+xgboost>=3.0             # benchmarked alternative (section 9)
 catboost>=1.2            # benchmarked alternative
-shap>=0.46               # feature attribution -> the "why" behind each prediction
-optuna>=4.0              # hyperparameter search (ml.ipynb section 10)
-joblib>=1.4              # saves and loads the fitted pipeline
-
-# ---- text features ----
-sentence-transformers>=5.0   # multilingual embeddings, run locally so claim text
-torch>=2.4                   # never leaves the machine (NL/SE/FI is EU personal data)
+optuna>=4.0              # hyperparameter search (section 10)
 
 # ---- serving ----
-fastapi>=0.115           # async matters: /explain waits ~50s on the LLM
+fastapi>=0.115
 uvicorn[standard]>=0.30
 openai>=1.50             # the client for OpenRouter (OpenAI-compatible API)
 
@@ -39,4 +55,4 @@ pytest>=8.0
 httpx>=0.27              # FastAPI's TestClient needs it
 
 # ---- experiment tracking / model registry ----
-mlflow>=3.0               # training runs, metrics, and the model registry
+mlflow>=3.0              # training runs, metrics, and the model registry

@@ -1,0 +1,86 @@
+# Continuous integration for the claim approval agent.
+#
+# The runner is a clean Ubuntu machine that has never seen this project. That is the
+# whole point: anything that works locally only because a file is lying around, an
+# environment variable is already set, or a package has been installed since March,
+# breaks here.
+#
+# Two things are deliberately absent from the repository, so the workflow has to cope
+# without them:
+#
+#   claim_model.joblib   17 MB of binary. Model artefacts version on a different
+#                        schedule from code; in production this comes from S3 or the
+#                        model registry. Here CI rebuilds it, which tests something
+#                        more useful than downloading it would - see the train step.
+#
+#   .env                 the OpenRouter key. Nothing here needs it: the guardrail
+#                        tests exercise a pure function, so no quota is spent and no
+#                        job depends on a free-tier service with no SLA.
+
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Rebuild the model from scratch, then check the whole suite against it.
+  # ---------------------------------------------------------------------------
+  test:
+    name: train and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30      # a hung download should fail, not burn an hour
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip         # reuses the wheel cache between runs
+
+      # The default PyPI wheel bundles the entire CUDA stack - cudnn, nccl, cublas -
+      # which is roughly 2.5 GB of download for hardware no runner has. Installing
+      # from the CPU index first means the rest of requirements.txt resolves against
+      # a torch that is already present. Same reasoning as the Dockerfile.
+      - name: install torch from the CPU-only index
+        run: pip install --index-url https://download.pytorch.org/whl/cpu torch
+
+      - name: install dependencies
+        run: pip install -r requirements.txt
+
+      # Not a convenience step. Fetching a prebuilt model would leave train.py itself
+      # untested: break the currency conversion or the text cleaning, and a CI that
+      # downloaded yesterday's artefact would still pass. The bug would surface at the
+      # next retrain, on a model already promoted. Building it here means the drift
+      # test below is checking the training code, not just the serving code.
+      - name: train the model
+        run: python train.py
+
+      # The gate that matters is test_predictions_match_training: it asserts the
+      # pipeline still reproduces [0.130, 0.008, 0.087, 0.101, 0.009]. It exists
+      # because of a real bug - `other or ""` returns NaN in Python, since NaN is
+      # truthy, which glued the string "nan" onto 78% of narratives and shifted every
+      # prediction. Nothing crashed. The answers were simply wrong. Run on a clean
+      # machine it proves something stronger: that training is reproducible at all.
+      - name: run the test suite
+        run: pytest tests -q
+
+  # ---------------------------------------------------------------------------
+  # Independent of the tests, so it runs in parallel and costs no extra wall time.
+  # ---------------------------------------------------------------------------
+  docker:
+    name: image builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Build only, never push - there is no registry to push to, and an image nobody
+      # deploys is not worth storing. This backs a claim the design document makes:
+      # that the image builds on a machine which has never held the trained model.
+      # It cannot, if the Dockerfile ever starts depending on one.
+      - name: build the container image
+        run: docker build -t claim-api .
