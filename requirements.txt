@@ -1,48 +1,23 @@
-# Development set: everything needed to explore, train, test and serve.
-# requirements-api.txt is the smaller serving subset that goes into the container.
-#
-# ---------------------------------------------------------------------------
-# Pinned in two tiers, matching requirements-api.txt.
-#
-# Anything that shapes the trained artefact is pinned EXACTLY. CI reruns train.py on
-# a clean machine and asserts it still reproduces [0.130, 0.008, 0.087, 0.101, 0.009];
-# with open ranges the runner would resolve whatever is newest that week, LightGBM
-# would split a tree slightly differently, and that test would fail for a reason that
-# has nothing to do with the change being tested.
-#
-# Everything else stays on a range. A newer pytest or matplotlib cannot move a
-# prediction, and holding them still would decline security fixes for no benefit.
-# ---------------------------------------------------------------------------
-
-# ---- reproduces the artefact: bump these only through a retrain ----
 numpy==2.4.6
 pandas==2.3.3
 scipy==1.18.0
 scikit-learn==1.9.0
-lightgbm==4.7.0          # the chosen model: native categorical + NaN handling
-shap==0.52.0             # feature attribution -> the "why" behind each prediction
-joblib==1.5.3            # saves and loads the fitted pipeline
-sentence-transformers==5.6.1   # multilingual embeddings, run locally so claim text
-torch>=2.4                     # never leaves the machine (NL/SE/FI is EU personal data)
-
-# ---- reading the source data ----
-openpyxl>=3.1            # pandas needs this to open the .xlsx; train.py fails without it
-
-# ---- explored in ml.ipynb, not shipped ----
-xgboost>=3.0             # benchmarked alternative (section 9)
-catboost>=1.2            # benchmarked alternative
-optuna>=4.0              # hyperparameter search (section 10)
+lightgbm==4.7.0          
+shap==0.52.0            
+joblib==1.5.3           
+sentence-transformers==5.6.1   
+torch>=2.4                     
+openpyxl>=3.1            
+xgboost>=3.0             
+catboost>=1.2            
+optuna>=4.0              
 
 # ---- serving ----
 fastapi>=0.115
 uvicorn[standard]>=0.30
-openai>=1.50             # the client for OpenRouter (OpenAI-compatible API)
+openai>=1.50             
 
 # ---- notebooks ----
-# NOTE: deliberately NOT the `jupyter` metapackage. It pulls in JupyterLab, whose
-# bundled extension files exceed the Windows 260-char path limit inside this folder.
-# The IDE supplies the notebook UI; these three give the kernel and programmatic runs.
-ipykernel>=6.29
 nbformat>=5.10
 nbconvert>=7.16
 
@@ -52,7 +27,7 @@ seaborn>=0.13
 
 # ---- tests ----
 pytest>=8.0
-httpx>=0.27              # FastAPI's TestClient needs it
+httpx>=0.27              
 
 # ---- experiment tracking / model registry ----
-mlflow>=3.0              # training runs, metrics, and the model registry
+mlflow>=3.0              

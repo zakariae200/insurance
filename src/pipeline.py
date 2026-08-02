@@ -1,19 +1,6 @@
 """
 Score a single insurance claim.
 
-The trained artefacts live in claim_model.joblib (written by ml.ipynb). This module
-rebuilds the exact same features for a new claim and returns both a risk score and
-the reasons behind it.
-
-The "reasons" part matters: a bare probability is not an explanation. We group SHAP
-contributions into human-readable buckets so the language model has something
-meaningful to talk about.
-
-    from src.pipeline import ClaimScorer
-
-    scorer = ClaimScorer()
-    result = scorer.score(claim_dict)
-    # {"risk": 0.34, "band": "review", "factors": [...]}
 """
 
 from __future__ import annotations
@@ -31,22 +18,12 @@ import pandas as pd
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-# Overridable so the container can mount the trained model rather than bake it in -
-# that keeps model releases independent of application releases, and lets the image
-# build on a machine that does not have the 17 MB file (it is gitignored).
 MODEL_PATH = Path(os.getenv("MODEL_PATH", PROJECT_ROOT / "claim_model.joblib"))
 
 REVIEW_THRESHOLD = float(os.getenv("REVIEW_THRESHOLD", "0.20"))
 
-# An AUC of 0.50 is a coin toss. Below this line the model is close enough to guessing
-# that its score should not decide anything on its own - ml.ipynb section 12 measured
-# the gap and concluded "the weak groups should go to a human, regardless of what the
-# model says". Claims in such a segment are never auto-approved, and the adjuster note
-# says so. The numbers themselves come from the bundle, not from here.
 WEAK_AUC = float(os.getenv("WEAK_AUC", "0.62"))
 
-# Feature columns are grouped into buckets a person can actually reason about.
-# "meaning_207" means nothing to a customer; "what you described" does.
 FACTOR_GROUPS = {
     "what the customer described": ("letters_", "meaning_"),
     "type of device":              ("device_class",),
@@ -59,8 +36,7 @@ DEVICE_WORDS = {"SMARTPHONE", "SMARTPHONES", "TABLET", "LAPTOP",
 
 
 # --------------------------------------------------------------------------- #
-# cleaning helpers - these must match ml.ipynb exactly or the model sees
-# different numbers than it was trained on
+# cleaning helpers and the pipeline
 # --------------------------------------------------------------------------- #
 
 def repair_text(value: Any) -> Any:
@@ -81,11 +57,6 @@ def repair_text(value: Any) -> Any:
 
 def as_text(value: Any) -> str:
     """Missing values become an empty string.
-
-    Note the trap this avoids: `value or ""` looks correct but NaN is *truthy*
-    in Python, so a missing note would become the literal string "nan" and get
-    glued onto the narrative. `other` is absent on 78% of claims, so that would
-    have corrupted almost every one of them.
     """
     if value is None or (isinstance(value, float) and np.isnan(value)):
         return ""
@@ -132,17 +103,11 @@ class ClaimScorer:
         self.categories = self.bundle["categories"]
         self.sek_per_eur = self.bundle["sek_per_eur"]
         self.base_rate = self.bundle["decline_rate"]
-        # Written by train.py. Missing on bundles produced before it existed, so an
-        # older model still loads - reliability just reports "unknown" for every claim.
         self.segment_auc = self.bundle.get("segment_auc", {})
         self._embedder = None
         self._explainer = None
 
-        # FACTOR_GROUPS is the only thing standing between 456 SHAP numbers and a
-        # sentence a person reads, and it maps by string prefix. A typo there does not
-        # raise: the group simply matches nothing, sums to zero, and is reported as
-        # "no real effect" - a whole category of reasons silently vanishing from every
-        # explanation. Checking coverage once at load turns that into a loud failure.
+        # Sanity checks
         covered = {column for column in self.column_order
                    for prefixes in FACTOR_GROUPS.values()
                    if any(column.startswith(p) or column == p for p in prefixes)}
@@ -152,13 +117,6 @@ class ClaimScorer:
                 f"columns, so their SHAP contributions would be dropped from every "
                 f"explanation: {sorted(missing)[:8]}"
             )
-
-        # The container pre-downloads one embedding model at build time and sets
-        # EMBEDDING_MODEL to say which. The bundle names the one training actually used,
-        # and that is the one this class loads. If they disagree the image is useless:
-        # sentence-transformers would reach for HuggingFace at boot, which in a subnet
-        # with no route to the internet means hanging rather than starting. Comparing
-        # them here turns that into a startup error naming both sides.
         baked = os.getenv("EMBEDDING_MODEL")
         wanted = self.bundle["embedding_model"]
         if baked and baked != wanted:
@@ -168,7 +126,6 @@ class ClaimScorer:
                 f"bundle that matches."
             )
 
-    # -- lazily loaded, because both are slow to construct -------------------
 
     @property
     def embedder(self):
@@ -241,11 +198,6 @@ class ClaimScorer:
         for label, prefixes in FACTOR_GROUPS.items():
             mask = [any(c.startswith(p) or c == p for p in prefixes) for c in features.columns]
             effect = float(values[np.array(mask)].sum())
-            # In log-odds, anything under 0.01 moves the probability by less than a
-            # quarter of a percent. Reporting it invites the language model to write a
-            # sentence about it - measured: an effect of +0.0004 produced "some details
-            # of your cover need confirming" in a customer letter, which is noise
-            # dressed as a concern. Silence is the honest translation of "negligible".
             if abs(effect) < 0.01:
                 direction = "no real effect"
             else:
@@ -257,14 +209,6 @@ class ClaimScorer:
 
     def reliability_for(self, claim: dict) -> dict:
         """How much the score for THIS claim deserves to be believed.
-
-        The headline AUC of 0.71 is an average, and averages hide their worst case:
-        laptops score 0.55, which is barely distinguishable from a coin toss. A claim
-        is only as reliable as its weakest dimension - a Finnish laptop theft is weak
-        three times over - so we report the minimum rather than a blend.
-
-        Every number here is read from the bundle, which means a retrain updates them
-        on its own. Nothing downstream keeps a copy that can go stale.
         """
         looked_up = {
             "country":      claim.get("country"),
@@ -292,15 +236,6 @@ class ClaimScorer:
 
     def score(self, claim: dict, review_threshold: float | None = None) -> dict:
         """Score one claim and explain why.
-
-        review_threshold is a business decision, not a technical one - see ml.ipynb
-        section 11. Below it a claim is safe to auto-approve; above it a human looks.
-
-        Two things send a claim to a human, not one. A high score is the obvious one.
-        The second is a weak segment: when the model is near guessing for this kind of
-        claim, a low score is not evidence of anything, so it cannot earn an automatic
-        approval. Without that rule one global cut-off would mean something different
-        for a smartphone than for a laptop while pretending to mean the same thing.
         """
         threshold = REVIEW_THRESHOLD if review_threshold is None else review_threshold
         features = self.build_features([claim])

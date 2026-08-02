@@ -27,8 +27,8 @@ import pytest
 from src import load_env_file
 from src.explain import (
     SKILLS,
-    _ask,
-    _record,
+    ask,
+    record,
     explain,
     adjuster_breaches,
     canonical,
@@ -278,7 +278,7 @@ def test_a_rate_limit_is_retried(monkeypatch):
     monkeypatch.setattr(time, "sleep", lambda seconds: None)
     api = _Boom(failures=2)
 
-    assert _ask(_client(api), "m", "customer", FACTS) == "a reply"
+    assert ask(_client(api), "m", "customer", FACTS) == "a reply"
     assert api.calls == 3, "expected two failures then a success"
 
 
@@ -287,7 +287,7 @@ def test_retries_give_up_rather_than_loop_forever(monkeypatch):
     api = _Boom(failures=99)
 
     with pytest.raises(Exception):
-        _ask(_client(api), "m", "customer", FACTS)
+        ask(_client(api), "m", "customer", FACTS)
     assert api.calls == 3
 
 
@@ -297,7 +297,7 @@ def test_a_bad_request_is_not_retried(monkeypatch):
     api = _Boom(failures=99, error_name="AuthenticationError")
 
     with pytest.raises(Exception):
-        _ask(_client(api), "m", "customer", FACTS)
+        ask(_client(api), "m", "customer", FACTS)
     assert api.calls == 1, "a permanent failure must fail on the first attempt"
 
 
@@ -306,7 +306,7 @@ def test_every_call_records_its_cost_and_outcome(caplog):
     usage = type("U", (), {"prompt_tokens": 700, "completion_tokens": 180,
                            "total_tokens": 880})()
     with caplog.at_level(logging.INFO, logger="src.explain"):
-        _record("adjuster", "openai/gpt-oss-20b:free", "ok", time.perf_counter(), usage)
+        record("adjuster", "openai/gpt-oss-20b:free", "ok", time.perf_counter(), usage)
 
     line = caplog.text
     assert "total_tokens=880" in line

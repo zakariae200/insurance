@@ -1,23 +1,5 @@
 """
 Turn a scored claim into an explanation written for a specific audience.
-
-pipeline.py gives us a risk score and a list of factors. That is not an explanation - a
-customer cannot act on "0.79" and an adjuster cannot verify it. This module sends those
-facts to a language model along with a skill, and gets back something the reader can use.
-
-Design notes:
-
-* Instructions live in skills/<name>/SKILL.md, so a prompt change is reviewable and
-  revertable like any other code change.
-* Every persona receives the SAME facts object. Only the skill differs, which means two
-  explanations of one claim can never contradict each other.
-* The API is asked to enforce JSON (response_format), rather than us hoping the model
-  obeys an instruction and then repairing the reply.
-
-    from src.explain import explain
-
-    explain(claim, scored, "customer")
-    explain(claim, scored, "adjuster")
 """
 
 from __future__ import annotations
@@ -45,20 +27,9 @@ SKILLS = {"customer": "customer-explanation",
 
 LOG = logging.getLogger(__name__)
 
-# Failures a second attempt can actually fix. A malformed reply or a rejected key is
-# not on this list: retrying those burns quota to reproduce the same answer.
 RETRYABLE = {"RateLimitError", "APITimeoutError", "APIConnectionError",
              "InternalServerError", "APIError"}
 
-
-# --------------------------------------------------------------------------- #
-# what a valid reply looks like
-#
-# A skill *asks* for a shape. Asking is not enforcing: a reply missing next_steps, or
-# one that leaks the risk score into a customer letter, parses as perfectly good JSON
-# and would be served with a 200. Both of those happened during testing, so the rules
-# the skills state in prose are restated here as code that can refuse.
-# --------------------------------------------------------------------------- #
 
 class CustomerExplanation(BaseModel):
     model_config = {"extra": "forbid"}
@@ -85,8 +56,7 @@ SCORE_SHAPED = re.compile(r"\d+[.,]\d+|\d+\s*%")
 # Internal vocabulary. "Our model scored you" is exactly the sentence to prevent.
 INTERNAL_WORDS = ("score", "model", "probabilit", "algorithm", "auc", "prediction")
 
-# Measured: the model wrote "we will contact you within 5 business days" when nothing
-# in the facts said so. A promise the insurer never made is worse than no promise.
+
 INVENTED_TIMELINE = re.compile(
     r"\d+\s*(?:business\s+|working\s+)?(?:day|week|hour|month)s?\b", re.IGNORECASE)
 
@@ -94,13 +64,7 @@ NUMBER = re.compile(r"\d+(?:[.,]\d{3})*(?:[.,]\d+)?")
 
 
 def canonical(value: str) -> str:
-    """Put a written number into one form so two spellings of it compare equal.
-
-    Measured against the live model: the facts carry a device value of 1449 and the
-    reply wrote "1,449". Both are the same number, and a guardrail that rejects a
-    correct answer over a thousands separator is worse than no guardrail - people
-    switch it off. Grouping separators are dropped; a decimal comma becomes a point.
-    """
+    """Put a written number into one form so two spellings of it compare equal."""
     if re.fullmatch(r"\d{1,3}(?:[,   ]\d{3})+", value):
         return re.sub(r"[,   ]", "", value)
     return value.replace(",", ".")
@@ -119,13 +83,7 @@ def customer_breaches(text: str) -> list[str]:
 
 
 def adjuster_breaches(text: str, facts: dict) -> list[str]:
-    """The adjuster may quote figures, but only figures it was actually given.
-
-    A rounded quote is fine - writing 0.71 for a measured 0.713 is honest shorthand -
-    so a number counts as grounded when it is a prefix of a known one or vice versa.
-    Anything else was invented, and an invented AUC is the one number in this system
-    that would make a human trust the model more than they should.
-    """
+    """The adjuster may quote figures, but only figures it was actually given."""
     known = {canonical(n) for n in NUMBER.findall(json.dumps(facts, ensure_ascii=False))}
     invented = sorted(
         written for written in set(NUMBER.findall(text))
@@ -157,10 +115,7 @@ def validate(reply: dict, persona: str, facts: dict) -> dict:
 
 @lru_cache(maxsize=8)
 def load_skill(name: str) -> str:
-    """Read skills/<name>/SKILL.md and return the body, dropping the YAML frontmatter.
-
-    The frontmatter is metadata for humans and discovery; the model needs the
-    instructions underneath it.
+    """Read skill.md and return the body, dropping the YAML frontmatter.
     """
     path = SKILL_DIR / name / "SKILL.md"
     if not path.exists():
@@ -172,30 +127,13 @@ def load_skill(name: str) -> str:
 
 
 def parse_json(text: str) -> dict:
-    """Parse a model reply, tolerating a markdown code fence around it.
-
-    We ask the API to enforce JSON with response_format, but OpenRouter passes that
-    through to the upstream provider and free-tier providers do not reliably honour it -
-    measured: gpt-oss-20b returns '```json\\n{...}\\n```' even with the flag set. Two
-    lines of tolerance is cheaper than losing the reply.
-    """
+    """Parse a model reply, tolerating a markdown code fence around it."""
     cleaned = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", text.strip())
     return json.loads(cleaned)
 
 
-def _record(persona: str, model: str, outcome: str, started: float, usage=None) -> None:
-    """One line per call: what it cost, how long it took, and whether it was usable.
-
-    Three signals a production system needs, and they all come from the same place:
-
-    * `total_tokens` is the bill. On Bedrock this is the dominant variable cost, so it
-      has to be attributable per call rather than discovered on an invoice.
-    * `latency_ms` is the user-facing number. /predict answers in 0.1s; this endpoint
-      takes tens of seconds, and the gap is the whole reason the two are separate.
-    * `outcome` is quality. A rising share of `rejected` means the model started
-      breaking the rules the skills set - drift you would otherwise only find by
-      reading explanations by hand.
-    """
+def record(persona: str, model: str, outcome: str, started: float, usage=None) -> None:
+    """One line per call: what it cost, how long it took, and whether it was usable."""
     LOG.info(
         "llm_call persona=%s model=%s outcome=%s latency_ms=%d "
         "prompt_tokens=%s completion_tokens=%s total_tokens=%s",
@@ -206,12 +144,8 @@ def _record(persona: str, model: str, outcome: str, started: float, usage=None) 
     )
 
 
-def _ask(client, model: str, persona: str, facts: dict, attempts: int = 3):
-    """Call the model, retrying only what a retry can fix.
-
-    The free tier returns 429 at 20 requests a minute, which a short backoff clears.
-    Anything else is raised immediately - failing fast beats failing slowly.
-    """
+def ask(client, model: str, persona: str, facts: dict, attempts: int = 3):
+    """Call the model, retrying only what a retry can fix."""
     for attempt in range(1, attempts + 1):
         try:
             return client.chat.completions.create(
@@ -235,11 +169,7 @@ def _ask(client, model: str, persona: str, facts: dict, attempts: int = 3):
 
 def explain(claim: dict, scored: dict, persona: str, model: str = DEFAULT_MODEL,
             timeout: float = 90.0) -> dict:
-    """Write an explanation of this claim for one audience.
-
-    Returns the model's JSON on success, or {"error": ...} if the call failed - the
-    caller decides whether to retry or show the reader nothing.
-    """
+    """Write an explanation of this claim for one audience."""
     if persona not in SKILLS:
         raise ValueError(f"unknown persona '{persona}', expected one of {list(SKILLS)}")
 
@@ -251,10 +181,6 @@ def explain(claim: dict, scored: dict, persona: str, model: str = DEFAULT_MODEL,
         "claim_type":     claim.get("claimType"),
         "policy_status":  claim.get("policyStatus"),
         "product":        claim.get("productName"),
-        # Parsed here rather than left for the model to dig out of the product code.
-        # The adjuster skill has to know whether this is a laptop, and asking a language
-        # model to split "NL_MANDATORY_ADLD_1Y_UPFRONT_WEARABLE_WATCH6" on underscores
-        # is a reasoning step that can quietly fail.
         "device":         device_from_product_code(claim.get("productName")),
         "device_value":   claim.get("rrp"),
         "excess_fee":     claim.get("excessFee"),
@@ -263,17 +189,7 @@ def explain(claim: dict, scored: dict, persona: str, model: str = DEFAULT_MODEL,
         "normal_rate":    scored["baseline_risk"],
         "times_normal":   scored["times_baseline"],
         "routing":        scored["band"],
-        # Measured by train.py and carried in the model bundle, so a retrain updates
-        # what the adjuster is told without anyone editing a prompt. The alternative -
-        # AUC figures written into SKILL.md - is a second copy that silently goes stale.
         "model_reliability": scored.get("reliability"),
-        # Only the factors that actually moved the prediction. /predict still returns
-        # all four groups, because an engineer reading the raw output wants to see the
-        # zeros - "type of device" contributes exactly nothing on the current model,
-        # which is itself worth knowing. A reader does not: given a factor, a language
-        # model will find something to say about it, and the skills then have to spend
-        # instructions asking it not to. Not sending it is cheaper and more reliable
-        # than asking twice.
         "what_drove_it": [factor for factor in scored["factors"]
                           if factor["direction"] != "no real effect"],
     }
@@ -283,15 +199,15 @@ def explain(claim: dict, scored: dict, persona: str, model: str = DEFAULT_MODEL,
 
     started = time.perf_counter()
     try:
-        reply = _ask(client, model, persona, facts)
+        reply = ask(client, model, persona, facts)
         parsed = parse_json(reply.choices[0].message.content)
 
     except Exception as error:
-        _record(persona, model, "api_error", started)
+        record(persona, model, "api_error", started)
         return {"error": f"{type(error).__name__}: {error}", "persona": persona}
 
     # Only now is it safe to hand this to a reader.
     checked = validate(parsed, persona, facts)
-    _record(persona, model, "rejected" if "error" in checked else "ok",
+    record(persona, model, "rejected" if "error" in checked else "ok",
             started, reply.usage)
     return checked
