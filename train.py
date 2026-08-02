@@ -278,6 +278,17 @@ def main() -> None:
             "sek_per_eur": SEK_PER_EUR,
             "trained_on": len(features),
             "decline_rate": float(df.y.mean()),
+            # Five predictions from the features this script just built, kept so the
+            # serving side can prove it rebuilds them identically. They travel with the
+            # artefact rather than being copied into a test, because the same numbers
+            # written down by hand would assert something stronger and untrue: that
+            # training reproduces bit-for-bit on any machine. It does not. Measured -
+            # perturbing the embeddings by 1e-7, the order of a float32 rounding
+            # difference between one BLAS library and another, moves one of these from
+            # 0.10 to 0.05. Tree splits are thresholds, so a value that drifts across
+            # one flips a leaf. Comparing within a single run removes that variable and
+            # leaves the one that matters: does pipeline.py agree with train.py?
+            "golden_predictions": model.predict_proba(features.head(5))[:, 1].tolist(),
             # Measured here, consumed at serving time by ClaimScorer.reliability_for.
             # This is the single source of truth for "how much should this score be
             # trusted": the routing rule and the adjuster prompt both read it, so a

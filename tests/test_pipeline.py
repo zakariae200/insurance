@@ -31,10 +31,6 @@ from src.pipeline import (
 
 DATA = "claim_use_case_dataset.xlsx"
 
-# What ml.ipynb printed for the first five claims after training. If the pipeline
-# ever stops reproducing these, feature building has drifted from training.
-EXPECTED_RISKS = [0.130, 0.008, 0.087, 0.101, 0.009]
-
 
 @pytest.fixture(scope="session")
 def scorer():
@@ -51,13 +47,33 @@ def real_claims():
 # --------------------------------------------------------------------------- #
 
 def test_predictions_match_training(scorer, real_claims):
-    """The whole point of this module: same claim in, same number out."""
-    features = scorer.build_features(real_claims)
-    risks = scorer.model.predict_proba(features)[:, 1]
-    assert np.allclose(risks, EXPECTED_RISKS, atol=0.001), (
-        f"feature building has drifted from ml.ipynb\n"
-        f"  expected {EXPECTED_RISKS}\n"
-        f"  got      {risks.round(3).tolist()}"
+    """The whole point of this module: same claim in, same number out.
+
+    The reference comes from the model bundle, written by train.py from the features it
+    built during training. Comparing against numbers written into this file instead
+    looked equivalent and was not: because CI retrains before testing, hardcoded values
+    quietly asserted that training reproduces bit-for-bit on any machine.
+
+    It does not, and the margin is not small. Perturbing the embeddings by 1e-7 - the
+    order of a float32 rounding difference between MKL and OpenBLAS - moves one of these
+    predictions from 0.10 to 0.05, because a tree split is a threshold and a value that
+    drifts across one flips a leaf. The CI failure was floating-point arithmetic, not
+    drift.
+
+    Reading the reference from the bundle removes the platform from the comparison and
+    leaves the question worth asking: does pipeline.py rebuild what train.py built? The
+    tolerance is 1e-4 rather than the old 1e-3, because two code paths on one machine
+    have no excuse to differ.
+    """
+    golden = scorer.bundle.get("golden_predictions")
+    assert golden, ("this bundle predates golden_predictions - rerun train.py, which "
+                    "records what the serving side has to reproduce")
+
+    risks = scorer.model.predict_proba(scorer.build_features(real_claims))[:, 1]
+    assert np.allclose(risks, golden, atol=1e-4), (
+        f"pipeline.py no longer rebuilds the features train.py trained on\n"
+        f"  training produced {np.round(golden, 5).tolist()}\n"
+        f"  serving produced  {risks.round(5).tolist()}"
     )
 
 

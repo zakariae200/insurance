@@ -1,16 +1,7 @@
 # Project configuration.
 #
 # `pythonpath` is the line that matters, and it exists because of a real CI failure.
-#
-# `python -m pytest` puts the working directory on sys.path; the bare `pytest` command
-# does not. Every local run in development used the first form, the workflow used the
-# second, and the difference stayed invisible until a clean runner reported
-# `ModuleNotFoundError: No module named 'src'` on all three test modules.
-#
-# Setting it here fixes the cause rather than the symptom: both invocations now resolve
-# `src` identically, on any machine, whichever way pytest is started. Changing the CI
-# command alone would have left the same trap waiting for the next person who typed
-# `pytest` out of habit.
+
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
