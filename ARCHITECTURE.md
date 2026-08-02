@@ -312,7 +312,113 @@ retrain (scheduled, or triggered by a drift alarm)
 
 ---
 
-## 6. Cost
+## 6. Evaluation and monitoring
+
+Section 5 covers how the system is built and shipped. This one covers how anyone knows it still works, and what would tell them it had stopped.
+
+### What "good" means, component by component
+
+| what | metric | today | why this one |
+|---|---|---|---|
+| **ML ranking** | PR-AUC | **0.396** (baseline 0.157) | 15.7% of claims are declined; accuracy would score 0.843 for approving everything |
+| **ML per segment** | AUC by country / device / claim type | 0.552 – 0.731 | the headline hides laptops at chance level |
+| **ML calibration** | Brier | **0.119** | `times_baseline` is a ratio of a probability to the base rate. If the probabilities drift out of calibration, "4.36x normal" becomes meaningless while still looking precise |
+| **Explanation conformance** | share of replies rejected by the guardrail | 0 in live testing | a rise means the model started breaking rules it used to keep |
+| **Explanation cost** | tokens per call | ~1,900 | the dominant variable cost on Bedrock |
+| **Latency** | `/predict` warm, `/explain` end to end | **0.28 s** / 17–50 s | two workloads, two expectations, two alarms |
+| **Service** | `/health`, container restarts | healthy | startup scores a throwaway claim, so an unhealthy task never receives traffic |
+
+The gap in that table is deliberate and worth naming: **nothing yet measures whether an explanation is *good*** — only whether it is *permitted*. That is the subject of the two sections below.
+
+### Two kinds of check, and why both are needed
+
+Conflating these is the most common mistake in LLM evaluation.
+
+| | **guardrail** (built) | **evaluation** (designed) |
+|---|---|---|
+| when | inline, in the request path | offline, against a fixed set |
+| coverage | **100% of traffic** | a sample |
+| cost | zero — regex and Pydantic | one LLM call per criterion |
+| determinism | total | a judge model, which can be wrong |
+| effect | **blocks** the reply | **scores** it |
+| answers | "is this allowed?" | "is this any good?" |
+
+A guardrail cannot judge tone, and a judge must never sit in the request path — it would double latency and cost to gate on a model that is itself fallible. They are complementary, not alternatives.
+
+### Detecting drift before the labels arrive
+
+Claims data drifts, and this dataset already proves it: the decline rate moved from **~15% across 2022-23 to 24%, 36% and 43% over the 2024 quarters**. A model trained on the earlier period is scoring a different world.
+
+The hard part is timing. **A claim decided today produces a label weeks later**, so accuracy metrics are always looking at the past. Three signals, in the order they become available:
+
+| signal | needs labels? | what it catches |
+|---|---|---|
+| **input drift** — feature distributions vs the training set | no | the mix of countries, devices or claim types shifting |
+| **prediction drift** — the distribution of `risk` | no | the model scoring systematically higher or lower; the **early warning** |
+| **concept drift** — per-segment AUC once outcomes land | yes | the relationship itself changing; the **confirmation**, weeks late |
+
+**Tooling: [Evidently](https://www.evidentlyai.com/ml-monitoring).** It ships 20+ statistical tests for tabular drift, handles prediction drift as a first-class case, and emits both an HTML report and JSON — so the same run feeds a human and a Grafana alarm. The reference distribution is the training set, which `train.py` already has in hand. Chosen over writing KS tests by hand because drift detection is a solved problem, and over a managed platform because this needs no account and no data leaving the VPC.
+
+Per-segment thresholds, not one global alarm: a 5% shift in a segment holding 50 laptops means something different from the same shift across 2,678 smartphones.
+
+### Evaluating the explanations
+
+The design is a small fixed evaluation set — 5 to 10 claims chosen to cover the corners: strong and weak segments, sudden and gradual narratives, all three languages, an unknown segment. Both personas are generated for each, then scored.
+
+**Deterministic scorers — free, and more of the criteria than expected fall here:**
+
+| check | why it is measurable without a judge |
+|---|---|
+| summary length within the 80–120 words the skill asks for | the skill states a number and nothing currently enforces it |
+| when `verdict` is `weak`, the adjuster note names the segment and its AUC | the whole point of carrying reliability into the prompt |
+| readability of the customer text | "plain language" becomes a Flesch score rather than an opinion |
+| every figure traceable to the facts | already enforced inline |
+
+**LLM-as-judge — sampled, offline, never blocking:**
+
+| criterion | why a regex cannot do it |
+|---|---|
+| **groundedness** of claims, not just numbers | a regex sees figures, not assertions |
+| **no decision announced** to the customer | *"your claim is not covered"* and *"gradual wear is not covered"* share their words and invert their meaning. A live reply landed on exactly this boundary |
+| **actionability** of the adjuster's checks | *"review the file"* is filler; *"confirm the incident date"* is work |
+| tone | not reducible to a rule |
+
+**Tooling: [`mlflow.genai.evaluate()`](https://mlflow.org/docs/latest/genai/eval-monitor/scorers/)**, with code-based scorers for the first table and LLM judges for the second. Chosen for one reason above its features: **MLflow already holds the model metrics, the prompt hashes and the `@champion` alias**, so explanation quality lands on the same run as the model and the prompts that produced it. Adding [DeepEval](https://deepeval.com/) — pytest-native and a fine tool — would create a second, parallel record of what worked. One source of truth beats two better ones.
+
+**[RAGAS](https://docs.ragas.io/) was considered and rejected:** its metrics are faithfulness, context precision and context recall, all of which score a *retrieval* step. There is no retrieval here. The facts are computed, not fetched.
+
+**The honest constraint:** the prototype runs on a free tier capped at 50 requests a day. Ten claims across two personas is 20 calls to generate and roughly 60 more to judge — over the daily budget before anything is measured twice. The evaluation set is therefore small by necessity, and the judge stays a scheduled offline job rather than something that runs per release. On a paid endpoint neither limit applies.
+
+### Responsible AI
+
+**Fairness.** The model is materially weaker on small groups, and section 12 of the notebook measured it rather than assumed it: laptops 0.552, wearables 0.556, Finland 0.577, theft 0.583, against 0.713 overall. A single global threshold would mean something different for each of them while appearing even-handed. The system therefore **never auto-approves a claim in a segment it cannot rank**, whatever the score. That costs roughly 9.6% of volume routed to a human, and removes the category "the model guessed and we believed it".
+
+The underlying cause is worth stating plainly because it points at the fix: feature importance shows the model **never splits on device type at all** — rank 452 of 456. It cannot tell a laptop from a phone. More laptop claims would help far more than more tuning.
+
+**Transparency.** Three separate mechanisms, aimed at three different readers:
+
+- **SHAP** turns 456 columns into four groups a person can argue with. The values are additive, so grouping them is exact rather than a summary.
+- **Two audiences, one set of facts.** The customer gets plain language and no score; the adjuster gets the number, the wording that drove it and what to verify. Because both read the same facts object, the two accounts of a claim cannot contradict each other.
+- **The model's own limits travel with it.** The adjuster is told `segment_auc` and `verdict` for the claim in front of them, read from the model bundle. No number is asserted by a prompt.
+
+**Accountability.** The model ranks; a human decides. Nothing in the system issues a decline, and the adjuster skill forbids implying that the model decided anything.
+
+**Data minimisation.** The API accepts 9 fields out of the 35 in a raw claim record. Everything else is refused rather than ignored — including `status`, the real outcome, which can therefore never reach the model or the language model.
+
+### What is not measured, and why
+
+Stating this is part of the plan, not an omission from it.
+
+| gap | why it is open |
+|---|---|
+| explanation quality in production | no live traffic, and no user feedback loop to learn from |
+| whether an adjuster agreed with the score | needs the decision recorded next to the prediction; that is the first thing to instrument in a real deployment |
+| fairness across protected attributes | age, gender and postcode are not in the dataset, deliberately. Proxy discrimination through device value would need a separate audit |
+| tone and helpfulness | the judge above is designed, not connected — see the free-tier constraint |
+
+---
+
+## 7. Cost
 
 | component | driver | control |
 |---|---|---|
@@ -332,7 +438,7 @@ retrain (scheduled, or triggered by a drift alarm)
 
 ---
 
-## 7. What was actually built
+## 8. What was actually built
 
 The brief asks for a design *and*, where possible, a demonstration. Built and verified locally:
 
@@ -346,9 +452,10 @@ The brief asks for a design *and*, where possible, a demonstration. Built and ve
 | **Input validation** | Pydantic rejects a claim with no narrative, and rejects `status` (the real outcome) being smuggled in |
 | **Output validation** | schema *and* behavioural guardrails on every LLM reply; a breach is a 502, not a 200 |
 | **Cost and quality telemetry** | one `llm_call` line per request: tokens, latency, outcome |
+| **CI** | `.github/workflows/ci.yml` — retrains the model on a clean runner, then runs the suite against it, plus an independent `docker build`. No secret required |
 | **Test suite** | **64 tests**, including the pipeline-drift gate and regression tests for two real LLM failures |
 
-Not yet built: the CI workflow, the drift script, and the Terraform skeleton.
+**Designed but not connected:** the Evidently drift job, the LLM-as-judge scorers, and a Terraform module. The first two are blocked on things a prototype does not have — production traffic and a paid LLM endpoint — rather than on effort; section 6 states which, and why. Terraform is left out because a module that has never been applied demonstrates less than a CI run anyone can click on, and the brief asks for IaC to be described rather than implemented.
 
 **What running it actually taught us**, none of which was visible from reading the code:
 
@@ -363,7 +470,7 @@ Not yet built: the CI workflow, the drift script, and the Terraform skeleton.
 
 ---
 
-## 8. Deliberately not chosen
+## 9. Deliberately not chosen
 
 | option | why not |
 |---|---|
