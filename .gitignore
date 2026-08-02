@@ -1,0 +1,31 @@
+# ---- secrets ----
+# The OpenRouter key must never be committed. See .env.example for what is needed.
+.env
+*.key
+
+# ---- trained artefacts ----
+# 17 MB, and rebuilt by running ml.ipynb. Model binaries do not belong in git -
+# in production these would live in S3 or a model registry, versioned separately
+# from the code that produced them.
+claim_model.joblib
+*.npy
+
+# ---- python ----
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# ---- os / editor ----
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.claude/
+
+# mlflow local backend
+mlruns/
+mlartifacts/
+mlflow.db

@@ -1,0 +1,377 @@
+# Deployment Architecture
+
+How the claim approval system runs in production on AWS, and why each piece was chosen.
+
+Every number in this document is measured from the working prototype, not estimated.
+
+---
+
+## What is being deployed
+
+```
+a claim arrives (9 fields, one of them free text)
+        │
+        ├─► ML scoring        risk 0.686, 4.36x normal, "review"
+        │                     + the factors behind it
+        │
+        └─► GenAI explanation  customer: plain language, no score
+                               adjuster: the number, the wording, what to verify
+```
+
+Two workloads with **opposite characteristics**, and that difference drives most of the design:
+
+| | `/predict` | `/explain` |
+|---|---|---|
+| needs the 90 MB embedding model | **yes** | **no** |
+| duration | **0.28 s** warm | **17-50 s**, measured across personas |
+| bottleneck | CPU | **waiting on an external API** |
+| cost per call | negligible | LLM tokens |
+| traffic | steady | bursty |
+
+---
+
+## The architecture
+
+```
+                          Internet
+                              │
+                      ┌───────▼────────┐
+                      │ Route 53 + WAF │   DNS, and common exploits blocked at the edge
+                      └───────┬────────┘
+                              │
+                      ┌───────▼────────┐
+                      │  API Gateway   │   one front door, two backends,
+                      └───┬────────┬───┘   separate throttles per endpoint
+                /predict  │        │  /explain
+                          │        │
+          ┌───────────────▼──┐  ┌──▼─────────────────┐
+          │  ALB (private)   │  │      Lambda         │
+          │        │         │  │  no model loaded    │
+          │  ┌─────▼──────┐  │  │  scales to zero     │
+          │  │ECS Fargate │  │  └──┬──────────────────┘
+          │  │ model warm │  │     │ PrivateLink
+          │  │ in memory  │  │     ▼
+          │  └─────┬──────┘  │  ┌──────────────────────┐
+          └────────┼─────────┘  │ Bedrock eu-central-1 │
+                   │            └──────────────────────┘
+        ┌──────────▼─────────┐
+        │ S3 (versioned)     │  model artefacts, fetched at deploy time
+        │ + Model Registry   │  @champion alias = what is live
+        └────────────────────┘
+
+  everything in private subnets, one VPC
+  CloudWatch collects logs and metrics from all of it
+```
+
+---
+
+## 1. Compute — the central decision
+
+**Scoring and explaining are split across two services because their workload profiles are opposite.**
+
+### `/predict` → ECS Fargate
+
+The model takes **~20 seconds to load** (a 90 MB embedding model plus the LightGBM bundle). On Fargate that happens **once when the task starts**; the container then serves thousands of requests from a warm model.
+
+**Startup scores a throwaway claim before accepting traffic.** Both heavy objects are built lazily — the embedder and the SHAP explainer — so without that step the *first real request* pays for them: measured at **24 seconds, against 0.28 for every request after it**. Warming them in the lifespan handler brought the first request to **3.2 seconds**. It also converts a class of failure: a missing `shap` or a corrupt bundle now breaks at startup, where the orchestrator sees it and withholds traffic, instead of surfacing as a 500 on a customer's claim while `/health` still reports `ok`.
+
+**Rejected alternatives:**
+
+| option | why not |
+|---|---|
+| **Lambda** | the 20-second load becomes a cold start on every scale-out. An adjuster hitting the first request of the morning waits 20 seconds. Lambda also costs ~3x Fargate above a modest volume |
+| **SageMaker Real-Time Endpoint** | billed 24/7 whether used or not. A claims queue is quiet at night — this rents an idle instance |
+| **EKS** | a Kubernetes cluster to run one container is operational cost with no benefit at this scale |
+
+Fargate bills per second at **$0.04048 per vCPU-hour**, needs no cluster management, and no GPU: inference is CPU-only.
+
+### `/explain` → Lambda
+
+This endpoint **holds no model**. It takes an already-scored result and calls Bedrock, spending tens of seconds *waiting* rather than computing — measured at 17 s for a customer explanation and up to 50 s for an adjuster note. Paying for a warm Fargate task to sit idle on HTTP is waste; Lambda scales to zero.
+
+**The second reason is blast radius.** If Bedrock is throttled or slow, `/explain` degrades and `/predict` is untouched. Scoring keeps working. Isolating the unreliable dependency is worth as much as the cost saving.
+
+**The same isolation is needed inside a single process, and getting it wrong is easy.** The endpoint was originally written `async def`, which reads like the right choice for something that spends its time waiting. It is the opposite: the work underneath is a *blocking* HTTP call, so on the event loop it froze every other request in the process. Measured with one explanation in flight, `/health` went from 130 ms to the full duration of the LLM call — and the container healthcheck gives up after 5 seconds, three times, so a single slow explanation was enough to have the task killed mid-request. Declaring the endpoint `def` puts it in FastAPI's threadpool, and `/health` answers in **131 ms** while an explanation runs.
+
+> Waiting on I/O only belongs on the event loop if the client is actually async. A synchronous client inside `async def` is worse than no concurrency at all.
+
+> **In one sentence:** compute is split by workload profile — scoring needs a warm 90 MB model so it is a long-running container; explaining holds no model and waits on an external API so it is serverless, which also isolates LLM failures from the scoring path.
+
+---
+
+## 2. The language model — Bedrock, and why it is not optional
+
+The claims are **Dutch, Swedish and Finnish** — EU personal data describing incidents.
+
+### Why Bedrock over calling a provider directly
+
+**GDPR.** Calling OpenAI or OpenRouter directly means a data-processor relationship with that vendor, a transfer mechanism, and — on a routed free tier — no control over which upstream provider actually receives the text. Through Bedrock there is **one AWS DPA**; the model vendor is a sub-processor of AWS. Anthropic's Bedrock terms explicitly prohibit training on customer data.
+
+**Data residency.** Running in **`eu-central-1` (Frankfurt)** keeps the data in the EU. Cross-Region Inference offers EU-only profiles if capacity must span regions without leaving the boundary.
+
+**PrivateLink.** With a VPC interface endpoint, calls from the private subnet reach Bedrock **without traversing the public internet**. Claim narratives never leave AWS's network.
+
+**It removes the API key.** With a third-party API you store a secret, rotate it, and worry about leaking it. With Bedrock you attach an **IAM role** — there is no secret to leak.
+
+### What the prototype used, and why that is stated openly
+
+The prototype ran on **OpenRouter's free tier**: zero cost, immediate to build, and its limits were measured rather than assumed —
+
+- **50 requests/day**, 20/minute (exhausted in one afternoon by a batch embedding job)
+- **no SLA**; seven free endpoints were delisted in a nine-day window
+- `response_format={"type":"json_object"}` is forwarded to the upstream provider and **not reliably honoured** — `gpt-oss-20b` returned fenced JSON despite it
+
+Acceptable for a demo. Not acceptable for customer-facing traffic, and not defensible for EU personal data.
+
+---
+
+## 3. Storage and model versioning
+
+### The problem this solves
+
+Model artefacts are **not source code**. They are large, binary, produced by computation, and versioned on a different schedule. Git-centric tooling assumes the repository is self-sufficient, which is false for ML — so a missing model surfaces repeatedly as a blocker: in the container build, in CI, and on a fresh clone.
+
+**The fix is one artefact store that every consumer reads from.**
+
+```
+S3 (versioned bucket)
+  └── models/claim-model/v1/claim_model.joblib
+
+Model Registry
+  └── claim-model  v1  @champion      ← what is live
+```
+
+### How it works in practice
+
+- **`@champion` is a movable alias.** Promotion repoints it at a new version; rollback repoints it back. No retraining, no redeploy.
+- *(MLflow deprecated `Staging`/`Production` stages in 2.9 — aliases are the current mechanism.)*
+- **The model is not baked into the container image.** It is mounted or fetched at deploy time, so a retrain does not require an application rebuild, and the image builds on a machine that has never seen the artefact.
+- **The embedding model *is* baked in**, deliberately: it is a fixed dependency of the code rather than a trained artefact, and downloading it at boot would mean the service cannot start when HuggingFace is unreachable.
+
+### Container images — ECR
+
+Image size was reduced from **11.2 GB to 3.33 GB** across two fixes, both of which only became visible when building in a clean Linux container:
+
+| fix | saved |
+|---|---|
+| install torch from the CPU-only index — the default PyPI wheel bundles the entire CUDA stack, useless without a GPU | 6.1 GB |
+| a serving-only requirements file, excluding the notebooks, benchmarked-but-unshipped model families, the tuning library and the test runner | 1.8 GB |
+
+This is not cosmetic: Fargate **pulls the whole image before a task can start**, so image size is directly cold-start latency, and ECR bills per GB-month for every version retained.
+
+---
+
+## 4. Networking and security
+
+```
+VPC
+├── public subnets   → ALB only
+└── private subnets  → Fargate tasks, Lambda
+    └── VPC endpoints (PrivateLink): Bedrock, S3, ECR, CloudWatch, Secrets Manager
+```
+
+**Why endpoints for everything:** with PrivateLink covering each dependency, the workload may need **no NAT Gateway at all**. That is both a security posture (no route to the internet from the subnet holding personal data) and a cost saving — NAT Gateways are a well-known source of surprise AWS bills.
+
+**IAM roles throughout**, never static keys: a task role for Fargate, an execution role for Lambda.
+
+---
+
+## 5. MLOps
+
+### Training is a command, not a ritual
+
+Before, the only way to produce a model was to open a notebook and run 48 cells by hand — unschedulable, unautomatable, and leaving no record of what produced the file.
+
+```bash
+python train.py --promote      # train, evaluate, register, move @champion
+```
+
+Every run records:
+
+| logged | why it matters |
+|---|---|
+| parameters | reproducibility |
+| **per-segment metrics** | see below — this is the important one |
+| `git_commit` | which code produced it |
+| **hashes of every `SKILL.md`** | which *prompts* were live |
+| the model artefact | the thing itself |
+
+### Monitoring must be per segment
+
+The measured breakdown:
+
+```
+overall                AUC 0.713      PR-AUC 0.396  (baseline 0.157)
+
+auc_smartphone  0.712        auc_se  0.731
+auc_tablet      0.638        auc_nl  0.707
+auc_wearable    0.556        auc_fi  0.577
+auc_laptop      0.552   ← barely above guessing
+auc_theft       0.583
+```
+
+**A single global AUC of 0.71 looks healthy while laptops sit at 0.552.** Worse, the model is weakest exactly where risk is highest — wearables decline at 45% and laptops at 30%, and those are the two segments it understands least, because the training data holds only 62 and 50 of them.
+
+So the dashboard breaks down by **country, device class and claim type**, and each segment gets its own alarm threshold. `train.py` logs these automatically on every retrain, so degradation shows up as a trend rather than being rediscovered by hand.
+
+**Why laptops are weak is not a mystery.** Feature importance says the model never splits on `device_class` at all — it is rank 452 of 456, with an importance of exactly zero. Three claims identical but for the product code all score `0.6861`. The narrative carries **98.1%** of the signal, cost and excess 1.8%, and the structured device and policy columns contribute nothing measurable. So the model is not *slightly worse* on laptops; it does not know a laptop from a phone, and the 0.552 follows from that. More laptop claims would help far more than another round of tuning.
+
+### Reliability travels with the model, not with the prompt
+
+The per-segment figures are not only a dashboard. Two things downstream need them at request time:
+
+1. **Routing.** A low score in a segment the model cannot rank is not evidence of anything, so it must not earn an automatic approval.
+2. **The adjuster's note.** Telling a human "0.69" without "and the model is guessing on this kind of claim" invites exactly the over-trust the score should not command.
+
+Both were originally solved by writing the AUC figures into `skills/adjuster-explanation/SKILL.md` by hand. That is **two sources of truth for one measurement**, and it failed the first time it was tested: after a retrain the prompt still claimed Finland was 0.65 when it had moved to 0.577, and Liquid Damage 0.60 when it had risen to 0.625 and was no longer weak at all. Nothing broke. The adjuster was simply told something false about how much to trust the number in front of them.
+
+The figures now travel inside the model artefact:
+
+```
+train.py                     measures per-segment AUC on held-out folds
+   └─► claim_model.joblib     bundle["segment_auc"]
+        └─► ClaimScorer.reliability_for(claim)
+             ├─► band = "review" when verdict is weak   ← routing
+             └─► facts["model_reliability"]             ← the prompt reads it
+```
+
+`reliability_for` reports the **weakest** dimension rather than a blend — a Finnish laptop theft is weak three times over, and averaging would hide that. The prompt no longer states any figure; it explains how to read the object it is given, and ends with *"never state a number that does not appear in the facts you were given"*, which is enforced in code rather than requested.
+
+Measured end to end: identical narrative, identical score, different routing.
+
+```
+SMARTPHONE / NL / Accidental   risk 0.0885   auto-approve   NL     0.707  ok
+LAPTOP     / NL / Accidental   risk 0.0885   review         LAPTOP 0.552  weak
+SMARTPHONE / FI / Theft        risk 0.0885   review         Theft  0.583  weak
+```
+
+The cost is roughly **9.6% of volume** routed to a human that a global threshold would have cleared. In exchange, the category "the model guessed and we believed it" stops existing.
+
+> The general rule this follows: **a system prompt carries policy and voice; the payload carries facts.** A measured number is a fact. Putting one in a prompt couples prompt versioning to model versioning, and the copy goes stale the next time anyone retrains.
+
+### What else to monitor
+
+| signal | why |
+|---|---|
+| input distribution by country / device / claim type | the weak segments could grow |
+| prediction distribution | a shift in average risk means something changed upstream |
+| decline rate by cohort | it already moved from ~15% (2022-23) to 24% / 36% / 43% across 2024 quarters |
+| per-segment AUC once labels arrive | the global figure hides the laptop problem |
+| **LLM output guardrails** | built, not planned — see below. The metric to watch is the *share of replies rejected*: a rise means the model started breaking rules it used to keep |
+| LLM latency, error rate, token cost | one structured line per call, so all three come from the same place |
+
+Every call to the language model emits:
+
+```
+llm_call persona=adjuster model=openai/gpt-oss-20b:free outcome=ok
+         latency_ms=33516 prompt_tokens=1173 completion_tokens=926 total_tokens=2099
+```
+
+`total_tokens` is the bill — on Bedrock the dominant variable cost, and it has to be attributable per call rather than discovered on an invoice. `latency_ms` is the user-facing number. `outcome` is quality: `ok`, `rejected` (the reply broke a rule), or `api_error`. A drift in the third would otherwise only be found by reading explanations by hand.
+
+### Guardrails — the rules the skills state, restated as code that refuses
+
+A skill *asks* for a shape and for behaviour. Asking is not enforcing, and the gap is not hypothetical. Running the live model against the first version of the skills produced two replies that were valid JSON and would have been served with a 200:
+
+| what the model wrote | why it was wrong |
+|---|---|
+| *"the amounts … reduce the likelihood of a claim being **approved**"* | the fact said `reduces risk`, i.e. the opposite. The translation table had no row for that direction, so the model invented a mapping and inverted it |
+| *"we will contact you within **5 business days**"* | a commitment the insurer never made, absent from the facts |
+
+Both prompts were fixed, and both failures are now regression tests. On top of that, `src/explain.py` validates every reply before a reader sees it:
+
+- **Schema** — a Pydantic model per persona, `extra="forbid"`. A reply missing `next_steps` is refused rather than served incomplete.
+- **The customer never sees the score** — decimals, percentages, and the words *score / model / probability / algorithm / AUC / prediction* are all refusals.
+- **No invented commitments** — any timeline expressed in days, weeks, hours or months is refused.
+- **The adjuster may quote figures, but only the ones it was given.** Every number in the reply must appear in the facts. Rounding is allowed (`0.71` for a measured `0.713`); inventing an AUC is not.
+
+A rejected reply returns the existing error contract and surfaces as a **502**, carrying the rejected text for debugging. The endpoint never serves an explanation that broke a rule.
+
+**A guardrail that blocks correct answers gets switched off**, so the numeric check needed one more fix found only by running it: the facts carried `1449` and the model wrote `1,449`. The first live call was rejected over a thousands separator. Numbers are now compared in a canonical form, which also covers the decimal comma used in Dutch, Swedish and Finnish.
+
+### CI/CD — for prompts as well as models
+
+```
+push code
+   ├── pytest                      ← includes the anti-drift gate below
+   └── docker build                ← proves the image builds on a clean machine
+
+edit skills/*.md
+   └── pytest tests/test_explain.py    ← 29 tests, no network, 2.7s
+       the hard rules are enforced in code, so a prompt edit that
+       reintroduces a known failure fails the build
+
+retrain (scheduled, or triggered by a drift alarm)
+   ├── train.py → evaluate → register a new version
+   └── promote @champion after approval
+```
+
+**The gate that matters:** `test_predictions_match_training` asserts the pipeline still reproduces `[0.130, 0.008, 0.087, 0.101, 0.009]`. That test exists because of a real bug — `other or ""` returns `NaN` in Python because NaN is truthy, which silently glued the string `"nan"` onto 78% of narratives and shifted predictions without any error. **Nothing crashed. The answers were just wrong.** That test failing must block a deploy.
+
+**Prompt changes are product changes.** Skills live in `skills/*/SKILL.md`, so editing what a customer reads is a reviewed pull request with a diff — not a string buried in Python. The honest limit: automated checks can enforce the hard rules but cannot judge whether an explanation is *good*. Tone needs a human reviewer or an LLM-as-judge, and the pipeline should say so rather than imply coverage it does not have.
+
+---
+
+## 6. Cost
+
+| component | driver | control |
+|---|---|---|
+| Fargate | per second, $0.04048/vCPU-hour | scale tasks, not workers — each worker holds its own copy of the model |
+| Lambda | per invocation + duration | scales to zero when no explanations are requested |
+| **Bedrock** | **per token — the dominant variable cost** | see below |
+| ECR | per GB-month | 3.33 GB per image version, down from 11.2 GB |
+| S3 | per GB-month | model artefacts are 17 MB each |
+| NAT Gateway | hourly + per GB | **avoided entirely** via VPC endpoints |
+
+**Controlling LLM cost** is the main lever, and the architecture already supports it:
+
+- `/predict` is free of LLM cost — explanations are requested separately, not generated for every claim
+- most claims are auto-approved and need no explanation at all
+- API Gateway throttles `/explain` independently of `/predict`
+- explanations are deterministic given a claim (`temperature=0`), so they are cacheable
+
+---
+
+## 7. What was actually built
+
+The brief asks for a design *and*, where possible, a demonstration. Built and verified locally:
+
+| | evidence |
+|---|---|
+| **REST API** | `src/api.py` — `/`, `/health`, `/predict`, `/explain`; warm at startup, `/health` answers in 131 ms while an explanation runs |
+| **Container** | `Dockerfile` — builds, runs, healthcheck passes, **predictions identical to local (0.6861)** |
+| **Model registry** | MLflow — `claim-model`, `@champion`, per-segment metrics, prompt hashes |
+| **Training as code** | `train.py` — schedulable, CI-runnable, and the single source of the reliability figures the serving side reads |
+| **Segment-aware routing** | a claim in a segment the model cannot rank is never auto-approved, whatever its score |
+| **Input validation** | Pydantic rejects a claim with no narrative, and rejects `status` (the real outcome) being smuggled in |
+| **Output validation** | schema *and* behavioural guardrails on every LLM reply; a breach is a 502, not a 200 |
+| **Cost and quality telemetry** | one `llm_call` line per request: tokens, latency, outcome |
+| **Test suite** | **64 tests**, including the pipeline-drift gate and regression tests for two real LLM failures |
+
+Not yet built: the CI workflow, the drift script, and the Terraform skeleton.
+
+**What running it actually taught us**, none of which was visible from reading the code:
+
+| found by | what it was |
+|---|---|
+| retraining | the AUC figures hardcoded in a prompt had already gone stale |
+| feature importance | `device_class` is never used — the model cannot tell a laptop from a phone |
+| the first live LLM call | the customer explanation inverted a factor's meaning, and invented a 5-day SLA |
+| the first live call after adding the guardrail | the guardrail itself rejected a correct reply over a thousands separator |
+| timing a cold start | the first real request paid 24 seconds for lazily-built objects |
+| holding a request open | `async def` on a blocking call froze the entire process |
+
+---
+
+## 8. Deliberately not chosen
+
+| option | why not |
+|---|---|
+| **SageMaker endpoints** | 24/7 billing for a workload that is idle at night |
+| **EKS** | cluster operations without cluster-scale problems |
+| **Lambda for scoring** | 20-second model load becomes a cold start |
+| **Multi-agent LLM orchestration** | the routing information — which audience, whether to score — is already known from the request. An orchestrator would add two LLM round-trips, triple latency, and create a failure mode where an internal note quoting model AUCs reaches a customer |
+| **A feature store** | eight structured features on one dataset; the operational cost exceeds the benefit |
+| **Fine-tuning an LLM** | 2,880 rows with 453 positives. Prompting reaches the ceiling this data supports |
+
+> The guiding principle: start with the simplest architecture that meets the requirement and add governance as the portfolio grows. This is a claims queue, not a high-traffic API — Fargate plus Lambda plus Bedrock is proportionate, and recommending more would be over-engineering.

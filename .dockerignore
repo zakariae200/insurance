@@ -1,0 +1,39 @@
+# Keep the build context small and secrets out of the image.
+
+# secrets - must never end up in a layer
+.env
+*.key
+
+# notebooks and analysis: not needed to serve the API
+*.ipynb
+.ipynb_checkpoints/
+eda.ipynb
+ml.ipynb
+Explanation.md
+*.xlsx
+
+# trained artefacts and experiment tracking: never copied into the image, but every
+# byte here is uploaded to the daemon on each build. These four alone were 51 MB of
+# a 53 MB context. The model arrives as a mount at run time, not through the context.
+claim_model.joblib
+mlruns/
+mlartifacts/
+mlflow.db
+
+# tests run in CI against the source tree, not inside the image
+tests/
+
+# caches and local environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.npy
+
+# git and editors
+.git/
+.gitignore
+.vscode/
+.idea/
+.claude/
