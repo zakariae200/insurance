@@ -49,8 +49,7 @@ SKILL_DIR = PROJECT_ROOT / "skills"
 EMBEDDING_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 SEK_PER_EUR = 11.3
 
-# Settled in ml.ipynb: four model families scored within noise of each other, and 25
-# Optuna trials made things worse on folds the search had not seen (0.377 vs 0.386).
+
 # These are the defaults that survived.
 MODEL_SETTINGS = dict(
     n_estimators=400,
@@ -101,7 +100,7 @@ def build_features(df: pd.DataFrame) -> tuple[pd.DataFrame, TfidfVectorizer, Tru
         "claimType":     df.claimType,
         "policyStatus":  df.policyStatus,
         "excessFee_eur": df.excessFee / rate,          # SE prices in SEK, NL/FI in EUR,
-        "rrp_eur":       df.rrp / rate,                # and nothing in the file says so
+        "rrp_eur":       df.rrp / rate,                
         "excess_ratio":  df.excessFee / df.rrp.replace(0, np.nan),
     })
     for column in CATEGORICAL:
@@ -121,27 +120,14 @@ def build_features(df: pd.DataFrame) -> tuple[pd.DataFrame, TfidfVectorizer, Tru
     features = pd.concat([
         structured.reset_index(drop=True),
         pd.DataFrame(letters).add_prefix("letters_"),
-        pd.DataFrame(meaning).add_prefix("meaning_"),      # kept whole: squeezing these
-    ], axis=1)                                             # measured worse (0.371 vs 0.391)
+        pd.DataFrame(meaning).add_prefix("meaning_"),      
+    ], axis=1)                                             
 
     return features, tfidf, svd, meaning
 
 
 def evaluate(features: pd.DataFrame, df: pd.DataFrame, folds: int = 5) -> tuple[dict, dict]:
     """Score with group-aware CV, overall and per segment.
-
-    Per segment matters: the headline AUC of 0.72 hides laptops at 0.54, which is
-    barely above guessing. A single number would look healthy while the segment
-    where risk is highest quietly fails.
-
-    Returns two views of the same numbers:
-
-    * `metrics` - flat floats, which is all MLflow can log.
-    * `segment_auc` - nested by dimension, which is what gets saved into the bundle so
-      the serving side can look up "how reliable is this model for THIS claim". Without
-      it the figures live only in the run history, and anything downstream that needs
-      them - the routing rule, the adjuster prompt - has to hardcode a copy that goes
-      stale the next time this script runs.
     """
     y = df.y.values
     out_of_fold = np.zeros(len(df))
@@ -176,10 +162,6 @@ def evaluate(features: pd.DataFrame, df: pd.DataFrame, folds: int = 5) -> tuple[
 
 class ClaimApprovalModel(mlflow.pyfunc.PythonModel):
     """Wraps the saved bundle so MLflow can register and serve it.
-
-    log_artifact alone only uploads a file - the registry needs a *logged model* it
-    knows how to load. Wrapping it also means anything that speaks MLflow can serve
-    this without importing our code directly.
     """
 
     def load_context(self, context):
@@ -194,16 +176,6 @@ class ClaimApprovalModel(mlflow.pyfunc.PythonModel):
 
 def tracking_uri() -> str:
     """Where runs are recorded.
-
-    MLflow 3 defaults to `sqlite:///mlflow.db` *relative to the working directory*, so
-    training from the project root and opening the UI from anywhere else silently point
-    at two different databases - one of them empty. Resolving an absolute path removes
-    that whole class of confusion.
-
-    MLFLOW_TRACKING_URI overrides it, which is how the same script targets a hosted
-    tracking server in production without a code change:
-
-        MLFLOW_TRACKING_URI=https://mlflow.internal.example.com python train.py --promote
     """
     configured = os.getenv("MLFLOW_TRACKING_URI")
     if configured:
@@ -222,10 +194,6 @@ def current_commit() -> str:
 
 def skill_versions() -> dict:
     """Hash each SKILL.md.
-
-    Explanations are as much a part of what a customer receives as the score is, so a
-    run should record which prompts were live. Model versioning is common; tying prompt
-    versions to the same run is what makes an explanation reproducible later.
     """
     hashes = {}
     for path in sorted(SKILL_DIR.glob("*/SKILL.md")):
@@ -278,21 +246,7 @@ def main() -> None:
             "sek_per_eur": SEK_PER_EUR,
             "trained_on": len(features),
             "decline_rate": float(df.y.mean()),
-            # Five predictions from the features this script just built, kept so the
-            # serving side can prove it rebuilds them identically. They travel with the
-            # artefact rather than being copied into a test, because the same numbers
-            # written down by hand would assert something stronger and untrue: that
-            # training reproduces bit-for-bit on any machine. It does not. Measured -
-            # perturbing the embeddings by 1e-7, the order of a float32 rounding
-            # difference between one BLAS library and another, moves one of these from
-            # 0.10 to 0.05. Tree splits are thresholds, so a value that drifts across
-            # one flips a leaf. Comparing within a single run removes that variable and
-            # leaves the one that matters: does pipeline.py agree with train.py?
             "golden_predictions": model.predict_proba(features.head(5))[:, 1].tolist(),
-            # Measured here, consumed at serving time by ClaimScorer.reliability_for.
-            # This is the single source of truth for "how much should this score be
-            # trusted": the routing rule and the adjuster prompt both read it, so a
-            # retrain updates them without anyone editing a threshold or a prompt.
             "segment_auc": segment_auc,
         }
         joblib.dump(bundle, MODEL_PATH)
@@ -322,16 +276,11 @@ def main() -> None:
                 key=int,
             )
 
-            # Recorded on the version itself, so "which model is live, and how good was
-            # it?" is answerable from the registry without opening the run.
             client.set_model_version_tag("claim-model", version, "pr_auc",
                                          f"{metrics['pr_auc']:.4f}")
             client.set_model_version_tag("claim-model", version, "git_commit",
                                          current_commit())
 
-            # Aliases, not stages. MLflow deprecated Staging/Production stages in 2.9;
-            # an alias is a movable pointer, so promoting is repointing @champion at a
-            # new version and rolling back is repointing it at the old one.
             if args.promote:
                 client.set_registered_model_alias("claim-model", "champion", version)
                 print(f"registered claim-model v{version} and set alias @champion")

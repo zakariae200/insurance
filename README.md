@@ -1,6 +1,6 @@
 # GenAI-Powered Claim Approval Agent
 
-[![CI](https://github.com/zakariae200/claims/actions/workflows/ci.yml/badge.svg)](https://github.com/zakariae200/claims/actions/workflows/ci.yml)
+[![CI](https://github.com/zakariae200/insurance/actions/workflows/ci.yml/badge.svg)](https://github.com/zakariae200/insurance/actions/workflows/ci.yml)
 
 Predicts whether a device-insurance claim will be declined, and explains the result in
 two registers — one for the policyholder, one for the adjuster who decides the case.
